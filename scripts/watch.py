@@ -28,6 +28,8 @@ SAMPLE_WATCHLIST = """# 自选股清单：每行一只，列：代码,名称,涨
 NEWS_REFRESH = 60  # 新闻/公告刷新间隔（秒）
 MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={}"
 MINUTE_REFRESH = 60  # 当日分时刷新间隔（秒）
+KLINE_REFRESH = 300  # 日K / MACD、KDJ 刷新间隔（秒）
+TICKS_N = 30  # 逐笔成交保留条数
 BULL_WORDS = ("预增", "扭亏", "回购", "增持", "中标", "签约", "签订", "获批", "批准", "注册",
               "突破", "新高", "涨停", "上调", "增长", "盈利", "分红", "股权激励", "战略合作",
               "合资", "投产", "扩产", "交付", "订单", "专利", "补贴", "超预期", "量产", "落地",
@@ -149,6 +151,8 @@ def parse_quote(sym, p):
         "limit_down": _f(p[48]),
         "vol_ratio": _f(p[49]),
         "avg_price": _f(p[51]),
+        "bids": [[_f(p[9 + i * 2]), int(_f(p[10 + i * 2]))] for i in range(5)],
+        "asks": [[_f(p[19 + i * 2]), int(_f(p[20 + i * 2]))] for i in range(5)],
         "suspended": suspended,
     }
 
@@ -381,6 +385,94 @@ def fetch_minute(sym):
     return {"date": str(inner.get("date") or ""), "points": pts}
 
 
+def fetch_ticks(symbol, n=30):
+    """逐笔成交（东方财富）：返回 [[time, price, vol(手), side], ...]，时间正序；side 为 "买" / "卖"。"""
+    mkt = "1" if symbol.startswith("sh") else "0"
+    url = ("https://push2.eastmoney.com/api/qt/stock/details/get?secid=%s.%s"
+           "&fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55&pos=-%d" % (mkt, symbol[2:], n))
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://quote.eastmoney.com/"})
+    d = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8", errors="replace"))
+    out = []
+    for s in ((d.get("data") or {}).get("details") or []):
+        a = str(s).split(",")
+        if len(a) < 5:
+            continue
+        out.append([a[0], _f(a[1]), int(_f(a[2])), "买" if a[4] == "2" else "卖"])
+    return out
+
+
+def fetch_kline(sym, n=80):
+    """前复权日K（腾讯）：返回 [[date, open, close, high, low, vol], ...]，时间正序。"""
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,{n},qfq"
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://gu.qq.com/"})
+    d = json.loads(urllib.request.urlopen(req, timeout=8).read().decode("utf-8", errors="replace"))
+    node = (d.get("data") or {}).get(sym) or {}
+    rows = node.get("qfqday") or node.get("day") or []
+    out = []
+    for r in rows:
+        if len(r) < 6:
+            continue
+        out.append([r[0], _f(r[1]), _f(r[2]), _f(r[3]), _f(r[4]), _f(r[5])])
+    return out
+
+
+def _ema(vals, n):
+    k = 2.0 / (n + 1)
+    e = vals[0]
+    out = []
+    for v in vals:
+        e = v * k + e * (1 - k)
+        out.append(e)
+    return out
+
+
+def calc_macd(closes, fast=12, slow=26, sig=9):
+    if len(closes) < slow + sig:
+        return None
+    ef = _ema(closes, fast)
+    es = _ema(closes, slow)
+    dif = [a - b for a, b in zip(ef, es)]
+    dea = _ema(dif, sig)
+    hist = [2 * (a - b) for a, b in zip(dif, dea)]
+    return dif, dea, hist
+
+
+def calc_kdj(highs, lows, closes, n=9):
+    ks, ds, js = [], [], []
+    k = d = 50.0
+    for i in range(len(closes)):
+        lo = min(lows[max(0, i - n + 1): i + 1])
+        hi = max(highs[max(0, i - n + 1): i + 1])
+        rsv = 50.0 if hi == lo else (closes[i] - lo) / (hi - lo) * 100.0
+        k = k * 2 / 3 + rsv / 3
+        d = d * 2 / 3 + k / 3
+        ks.append(k)
+        ds.append(d)
+        js.append(3 * k - 2 * d)
+    return ks, ds, js
+
+
+def build_indicators(rows):
+    """日K → MACD(12,26,9) + KDJ(9,3,3) 序列；不足 40 根返回 None。"""
+    if len(rows) < 40:
+        return None
+    closes = [r[2] for r in rows]
+    highs = [r[3] for r in rows]
+    lows = [r[4] for r in rows]
+    mc = calc_macd(closes)
+    if not mc:
+        return None
+    dif, dea, hist = mc
+    ks, ds, js = calc_kdj(highs, lows, closes)
+    return {
+        "date": [r[0] for r in rows],
+        "macd": {"dif": [round(x, 4) for x in dif], "dea": [round(x, 4) for x in dea],
+                 "hist": [round(x, 4) for x in hist]},
+        "kdj": {"k": [round(x, 2) for x in ks], "d": [round(x, 2) for x in ds],
+                "j": [round(x, 2) for x in js]},
+    }
+
+
 def build_forecast(q, news_items, now):
     """规则化短线参考：新闻情绪 + 当日量价。仅供参考，不构成投资建议。"""
     cutoff = (now - timedelta(hours=72)).strftime("%Y-%m-%d %H:%M")
@@ -471,6 +563,10 @@ def main():
     news_ts = 0.0
     minute_map = {}
     minute_ts = 0.0
+    ind_map = {}
+    ind_ts = 0.0
+    ticks_map = {}
+    tick_warn_ts = 0.0
     seq = 0
     fails = 0
     clock_offset = 0.0
@@ -518,6 +614,22 @@ def main():
                     minute_map[e["symbol"]] = fetch_minute(e["symbol"])
                 except Exception as exc:
                     print(f"[warn] 分时抓取失败 {e['symbol']}：{type(exc).__name__} {exc}", flush=True)
+        if time.time() - ind_ts >= KLINE_REFRESH:
+            ind_ts = time.time()
+            for e in entries:
+                try:
+                    ind = build_indicators(fetch_kline(e["symbol"], 80))
+                    if ind:
+                        ind_map[e["symbol"]] = ind
+                except Exception as exc:
+                    print(f"[warn] K线/指标抓取失败 {e['symbol']}：{type(exc).__name__} {exc}", flush=True)
+        for e in entries:
+            try:
+                ticks_map[e["symbol"]] = fetch_ticks(e["symbol"], TICKS_N)
+            except Exception as exc:
+                if time.time() - tick_warn_ts > 60:
+                    tick_warn_ts = time.time()
+                    print(f"[warn] 逐笔抓取失败 {e['symbol']}：{type(exc).__name__} {exc}", flush=True)
         forecasts = {}
         for st in stocks:
             sym0 = st.get("symbol")
@@ -537,6 +649,8 @@ def main():
                              "preclose": (quotes.get(sym) or {}).get("preclose", 0),
                              "points": md.get("points", [])}
                        for sym, md in minute_map.items()},
+            "ticks": ticks_map,
+            "indicators": ind_map,
         }
         atomic_write(os.path.join(args.out, "snapshot.js"),
                      "window.__SNAPSHOT__ = " + json.dumps(snap, ensure_ascii=False) + ";\n")

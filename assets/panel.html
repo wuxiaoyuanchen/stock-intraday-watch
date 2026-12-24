@@ -73,6 +73,19 @@
   .chover .ctime { color:#9cc4ff; }
   .chover b.up, .chover span.up { color:var(--up); }
   .chover b.down, .chover span.down { color:var(--down); }
+  .chart.ind { height:120px; cursor:default; }
+  .indhead { font-size:12px; color:var(--dim); margin:6px 0 0; font-variant-numeric:tabular-nums; }
+  .indhead b { color:var(--text); font-weight:600; }
+  .indhead b.up { color:var(--up); }
+  .indhead b.down { color:var(--down); }
+  .obwrap { display:flex; flex-wrap:wrap; gap:12px; margin:8px 0 4px; }
+  .obbox { flex:1 1 230px; background:#121722; border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
+  .obtitle { font-size:12px; color:var(--dim); margin-bottom:2px; }
+  table.obt, table.tkt { width:100%; min-width:0; border-collapse:collapse; font-size:12px; }
+  table.obt td, table.tkt td, table.tkt th { padding:2px 4px; text-align:right; border-bottom:1px solid #1d2431; font-variant-numeric:tabular-nums; }
+  table.obt td:first-child, table.tkt td:first-child, table.tkt th:first-child { text-align:left; }
+  table.tkt th { color:var(--dim); font-weight:500; }
+  table.obt tr:last-child td, table.tkt tbody tr:last-child td { border-bottom:none; }
 </style>
 </head>
 <body>
@@ -228,11 +241,19 @@ function renderCharts(s) {
         '<div class="chead"><span class="chead-txt"></span>' +
         '<span class="clegend"><i class="lg-price"></i>分时<i class="lg-avg"></i>均价</span></div>' +
         '<div class="chover"></div>' +
-        '<canvas class="chart"></canvas></div>';
+        '<canvas class="chart"></canvas>' +
+        '<div class="indhead" data-kind="macd"></div>' +
+        '<canvas class="chart ind" data-kind="macd"></canvas>' +
+        '<div class="indhead" data-kind="kdj"></div>' +
+        '<canvas class="chart ind" data-kind="kdj"></canvas>' +
+        '<div class="obwrap">' +
+          '<div class="obbox"><div class="obtitle">五档盘口</div><div class="obbody"></div></div>' +
+          '<div class="obbox"><div class="obtitle">逐笔成交</div><div class="tickbody"></div></div>' +
+        '</div></div>';
     }).join('') || '<div class="fmeta">清单为空</div>';
     stocks.forEach(function (q, i) {
       var card = box.querySelector('.chartcard[data-i="' + i + '"]');
-      var cv = card ? card.querySelector('canvas') : null;
+      var cv = card ? card.querySelector('canvas.chart:not(.ind)') : null;
       if (cv) bindChartHover(cv, card);
     });
   }
@@ -247,7 +268,7 @@ function renderCharts(s) {
       '<span class="cpct ' + c + '">' + (q.pct > 0 ? '+' : '') + fmt(q.pct, 2) + '%</span>' +
       '<span class="clegend" style="margin-left:10px">昨收 ' + fmt(m.preclose || q.preclose, 2) +
       ' · ' + (m.date ? esc(m.date) : '') + ' · ' + pts.length + ' 分钟</span>';
-    var cv = card.querySelector('canvas');
+    var cv = card.querySelector('canvas.chart:not(.ind)');
     if (!cv) return;
     cv._state = { q: q, m: m, pts: pts };
     if (cv._hover != null && cv._hover >= pts.length) cv._hover = null;
@@ -255,6 +276,9 @@ function renderCharts(s) {
       drawChart(cv, q, m, cv._hover);
       if (cv._hover != null) showHoverInfo(card, cv._state, cv._hover);
     }
+    drawIndicators(card, (s.indicators || {})[q.symbol]);
+    renderOrderbook(card, q);
+    renderTicks(card, (s.ticks || {})[q.symbol] || []);
   });
 }
 
@@ -423,6 +447,133 @@ function drawChart(cv, q, m, hover) {
     ctx.fill();
     ctx.restore();
   }
+}
+
+function renderOrderbook(card, q) {
+  var body = card.querySelector('.obbody');
+  if (!body) return;
+  var asks = q.asks || [], bids = q.bids || [];
+  var has = asks.some(function (x) { return x[0] > 0; }) || bids.some(function (x) { return x[0] > 0; });
+  if (!has) { body.innerHTML = '<div class="fmeta">暂无盘口数据</div>'; return; }
+  var pre = q.preclose || 0;
+  var rows = [];
+  function row(label, pv, cls) {
+    var c = pv[0] > pre ? 'up' : (pv[0] < pre ? 'down' : '');
+    rows.push('<tr class="' + cls + '"><td>' + label + '</td><td class="num ' + c + '">' +
+      (pv[0] > 0 ? fmt(pv[0], 2) : '--') + '</td><td class="num">' + (pv[1] || 0) + '</td></tr>');
+  }
+  for (var i = 4; i >= 0; i--) row('卖' + (i + 1), asks[i] || [0, 0], 'ask');
+  for (var k = 0; k < 5; k++) row('买' + (k + 1), bids[k] || [0, 0], 'bid');
+  body.innerHTML = '<table class="obt">' + rows.join('') + '</table>';
+}
+
+function renderTicks(card, ticks) {
+  var body = card.querySelector('.tickbody');
+  if (!body) return;
+  if (!ticks.length) { body.innerHTML = '<div class="fmeta">暂无逐笔数据</div>'; return; }
+  var rows = ticks.slice(-20).reverse().map(function (t) {
+    var c = t[3] === '买' ? 'up' : 'down';
+    return '<tr><td class="num">' + esc(t[0]) + '</td><td class="num ' + c + '">' + fmt(t[1], 2) + '</td>' +
+      '<td class="num">' + t[2] + '</td><td class="' + c + '">' + esc(t[3]) + '</td></tr>';
+  });
+  body.innerHTML = '<table class="tkt"><thead><tr><th>时间</th><th>价</th><th>量(手)</th><th>方向</th></tr></thead><tbody>' +
+    rows.join('') + '</tbody></table>';
+}
+
+function drawIndicators(card, ind) {
+  var mcv = card.querySelector('canvas[data-kind="macd"]');
+  var kcv = card.querySelector('canvas[data-kind="kdj"]');
+  var mh = card.querySelector('.indhead[data-kind="macd"]');
+  var kh = card.querySelector('.indhead[data-kind="kdj"]');
+  if (!mcv || !kcv) return;
+  if (!ind || !ind.macd || !ind.kdj) {
+    if (mh) mh.textContent = 'MACD / KDJ：等待日K数据…';
+    if (kh) kh.textContent = '';
+    return;
+  }
+  var m = ind.macd, kd = ind.kdj, i = m.dif.length - 1;
+  if (i < 0) return;
+  mh.innerHTML = 'MACD(12,26,9) 日线　DIF <b>' + m.dif[i].toFixed(3) + '</b>　DEA <b>' + m.dea[i].toFixed(3) +
+    '</b>　柱 <b class="' + (m.hist[i] >= 0 ? 'up' : 'down') + '">' + m.hist[i].toFixed(3) + '</b>';
+  kh.innerHTML = 'KDJ(9,3,3) 日线　K <b>' + kd.k[i].toFixed(1) + '</b>　D <b>' + kd.d[i].toFixed(1) +
+    '</b>　J <b>' + kd.j[i].toFixed(1) + '</b>';
+  drawMacd(mcv, ind);
+  drawKdj(kcv, ind);
+}
+
+function indCanvas(cv, H) {
+  var dpr = window.devicePixelRatio || 1;
+  var W = cv.clientWidth || 900;
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(H * dpr);
+  var ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  return { ctx: ctx, W: W, H: H };
+}
+
+function drawMacd(cv, ind) {
+  var m = ind.macd, n = m.dif.length;
+  var o = indCanvas(cv, 120), ctx = o.ctx, W = o.W, H = o.H;
+  var x0 = 4, x1 = W - 84, pw = x1 - x0, y0 = 8, y1 = H - 6, mid = (y0 + y1) / 2;
+  var mx = 0;
+  for (var i = 0; i < n; i++) mx = Math.max(mx, Math.abs(m.dif[i]), Math.abs(m.dea[i]), Math.abs(m.hist[i]));
+  if (mx <= 0) mx = 1;
+  var X = function (i2) { return x0 + (i2 + 0.5) / n * pw; };
+  var Y = function (v) { return mid - v / mx * ((y1 - y0) / 2) * 0.95; };
+  ctx.strokeStyle = '#252c3a'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(x0, mid + 0.5); ctx.lineTo(x1, mid + 0.5); ctx.stroke();
+  var bw = Math.max(1, pw / n * 0.62);
+  for (var j = 0; j < n; j++) {
+    var hv = m.hist[j], yy = Y(hv);
+    ctx.fillStyle = hv >= 0 ? 'rgba(240,75,75,0.8)' : 'rgba(31,185,122,0.8)';
+    ctx.fillRect(X(j) - bw / 2, Math.min(yy, mid), bw, Math.max(1, Math.abs(yy - mid)));
+  }
+  [[m.dif, '#9cc4ff'], [m.dea, '#ffb020']].forEach(function (ln) {
+    ctx.strokeStyle = ln[1]; ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    for (var k = 0; k < n; k++) {
+      var xx = X(k), yv = Y(ln[0][k]);
+      if (k === 0) ctx.moveTo(xx, yv); else ctx.lineTo(xx, yv);
+    }
+    ctx.stroke();
+  });
+  ctx.fillStyle = '#8a93a6'; ctx.font = '10px "Segoe UI",sans-serif';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(mx.toFixed(2), x1 + 6, y0 + 6);
+  ctx.fillText('0', x1 + 6, mid);
+  ctx.fillText((-mx).toFixed(2), x1 + 6, y1 - 6);
+}
+
+function drawKdj(cv, ind) {
+  var kd = ind.kdj, n = kd.k.length;
+  var o = indCanvas(cv, 120), ctx = o.ctx, W = o.W, H = o.H;
+  var x0 = 4, x1 = W - 84, pw = x1 - x0, y0 = 8, y1 = H - 6;
+  var lo = 0, hi = 100;
+  for (var i = 0; i < n; i++) { lo = Math.min(lo, kd.k[i], kd.d[i], kd.j[i]); hi = Math.max(hi, kd.k[i], kd.d[i], kd.j[i]); }
+  var X = function (i2) { return x0 + (i2 + 0.5) / n * pw; };
+  var Y = function (v) { return y1 - (v - lo) / (hi - lo) * (y1 - y0); };
+  [20, 50, 80].forEach(function (lv) {
+    var yy = Math.round(Y(lv)) + 0.5;
+    ctx.strokeStyle = lv === 50 ? '#3a4354' : '#252c3a';
+    ctx.setLineDash(lv === 50 ? [] : [3, 3]);
+    ctx.beginPath(); ctx.moveTo(x0, yy); ctx.lineTo(x1, yy); ctx.stroke();
+  });
+  ctx.setLineDash([]);
+  [[kd.k, '#9cc4ff'], [kd.d, '#ffb020'], [kd.j, '#c792ea']].forEach(function (ln) {
+    ctx.strokeStyle = ln[1]; ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    for (var k = 0; k < n; k++) {
+      var xx = X(k), yv = Y(ln[0][k]);
+      if (k === 0) ctx.moveTo(xx, yv); else ctx.lineTo(xx, yv);
+    }
+    ctx.stroke();
+  });
+  ctx.fillStyle = '#8a93a6'; ctx.font = '10px "Segoe UI",sans-serif';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(hi.toFixed(0), x1 + 6, y0 + 6);
+  ctx.fillText('50', x1 + 6, Y(50));
+  ctx.fillText(lo.toFixed(0), x1 + 6, y1 - 6);
 }
 
 function sentLabel(v) {
