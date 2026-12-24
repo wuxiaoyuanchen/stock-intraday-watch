@@ -67,7 +67,12 @@
   .clegend i { display:inline-block; width:14px; border-top:2px solid; vertical-align:middle; margin:0 3px 0 8px; }
   .lg-price { border-color:#9cc4ff; }
   .lg-avg { border-color:#ffb020; }
-  .chart { display:block; width:100%; height:300px; }
+  .chart { display:block; width:100%; height:300px; cursor:crosshair; }
+  .chover { font-size:12px; color:var(--dim); min-height:18px; margin:-2px 0 2px; font-variant-numeric:tabular-nums; }
+  .chover b { color:var(--text); font-weight:600; }
+  .chover .ctime { color:#9cc4ff; }
+  .chover b.up, .chover span.up { color:var(--up); }
+  .chover b.down, .chover span.down { color:var(--down); }
 </style>
 </head>
 <body>
@@ -162,6 +167,55 @@ function render(s) {
 
 var chartSig = '';
 var CHART_TOTAL = 240;
+function barTime(t) {
+  t = String(t || '');
+  return t.length >= 4 ? t.slice(0, 2) + ':' + t.slice(2, 4) : '--';
+}
+function bindChartHover(cv, card) {
+  var move = function (ev) {
+    var st = cv._state;
+    if (!st || !cv._geo || !st.pts.length) return;
+    var rect = cv.getBoundingClientRect();
+    var cx = (ev.touches && ev.touches.length ? ev.touches[0].clientX : ev.clientX) - rect.left;
+    var raw = (cx - cv._geo.x0) / cv._geo.pw * CHART_TOTAL;
+    if (raw < -0.5 || raw > st.pts.length - 0.5) {
+      if (cv._hover != null) {
+        cv._hover = null;
+        drawChart(cv, st.q, st.m, null);
+        var hv = card.querySelector('.chover');
+        if (hv) hv.innerHTML = '';
+      }
+      return;
+    }
+    var gi = Math.max(0, Math.min(st.pts.length - 1, Math.round(raw)));
+    if (cv._hover === gi) return;
+    cv._hover = gi;
+    drawChart(cv, st.q, st.m, gi);
+    showHoverInfo(card, st, gi);
+  };
+  cv.addEventListener('mousemove', move);
+  cv.addEventListener('touchmove', function (ev) { move(ev); ev.preventDefault(); }, { passive: false });
+  cv.addEventListener('mouseleave', function () {
+    var st = cv._state;
+    if (!st) return;
+    cv._hover = null;
+    if (cv._geo) drawChart(cv, st.q, st.m, null);
+    var hv = card.querySelector('.chover');
+    if (hv) hv.innerHTML = '';
+  });
+}
+function showHoverInfo(card, st, i) {
+  var p = st.pts[i], hv = card.querySelector('.chover');
+  if (!p || !hv) return;
+  var pre = st.m.preclose || st.q.preclose || p[1];
+  var pct = pre ? (p[1] - pre) / pre * 100 : 0;
+  var cc = pct > 0 ? 'up' : (pct < 0 ? 'down' : '');
+  hv.innerHTML = '<span class="ctime">' + barTime(p[0]) + '</span>' +
+    '　价 <b class="' + cc + '">' + fmt(p[1], 2) + '</b>' +
+    ' <span class="' + cc + '">' + (pct > 0 ? '+' : '') + pct.toFixed(2) + '%</span>' +
+    '　均价 <b>' + fmt(p[2], 2) + '</b>' +
+    '　量 <b>' + p[3] + '</b> 手';
+}
 function renderCharts(s) {
   var box = document.getElementById('chart-cards');
   var stocks = s.stocks || [];
@@ -173,8 +227,14 @@ function renderCharts(s) {
       return '<div class="chartcard" data-i="' + i + '">' +
         '<div class="chead"><span class="chead-txt"></span>' +
         '<span class="clegend"><i class="lg-price"></i>分时<i class="lg-avg"></i>均价</span></div>' +
+        '<div class="chover"></div>' +
         '<canvas class="chart"></canvas></div>';
     }).join('') || '<div class="fmeta">清单为空</div>';
+    stocks.forEach(function (q, i) {
+      var card = box.querySelector('.chartcard[data-i="' + i + '"]');
+      var cv = card ? card.querySelector('canvas') : null;
+      if (cv) bindChartHover(cv, card);
+    });
   }
   stocks.forEach(function (q, i) {
     var card = box.querySelector('.chartcard[data-i="' + i + '"]');
@@ -188,11 +248,17 @@ function renderCharts(s) {
       '<span class="clegend" style="margin-left:10px">昨收 ' + fmt(m.preclose || q.preclose, 2) +
       ' · ' + (m.date ? esc(m.date) : '') + ' · ' + pts.length + ' 分钟</span>';
     var cv = card.querySelector('canvas');
-    if (cv && pts.length) drawChart(cv, q, m);
+    if (!cv) return;
+    cv._state = { q: q, m: m, pts: pts };
+    if (cv._hover != null && cv._hover >= pts.length) cv._hover = null;
+    if (pts.length) {
+      drawChart(cv, q, m, cv._hover);
+      if (cv._hover != null) showHoverInfo(card, cv._state, cv._hover);
+    }
   });
 }
 
-function drawChart(cv, q, m) {
+function drawChart(cv, q, m, hover) {
   var pts = m.points || [];
   var dpr = window.devicePixelRatio || 1;
   var W = cv.clientWidth || 900;
@@ -203,7 +269,7 @@ function drawChart(cv, q, m) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
 
-  var padL = 4, padR = 56, padT = 6;
+  var padL = 4, padR = 84, padT = 6;
   var mainH = 196, gap = 14, volH = 56;
   var x0 = padL, x1 = W - padR, pw = x1 - x0;
   var mTop = padT, mBot = mTop + mainH;
@@ -221,6 +287,7 @@ function drawChart(cv, q, m) {
 
   function X(i) { return x0 + (i / CHART_TOTAL) * pw; }
   function Y(p) { return mTop + (hi - p) / (hi - lo) * mainH; }
+  cv._geo = { x0: x0, x1: x1, pw: pw, mTop: mTop, vBot: vBot, hi: hi, lo: lo, pre: pre };
 
   // 网格 + 昨收虚线
   ctx.lineWidth = 1;
@@ -237,14 +304,19 @@ function drawChart(cv, q, m) {
     ctx.beginPath(); ctx.moveTo(x, mTop); ctx.lineTo(x, vBot); ctx.stroke();
   });
 
-  // 右侧价格刻度
-  ctx.fillStyle = '#8a93a6';
+  // 右侧价格 / 涨跌幅刻度
   ctx.font = '11px "Segoe UI",sans-serif';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(fmt(hi, 2), x1 + 6, Y(hi) + 6);
+  var pctOf = function (v) { return (v >= pre ? '+' : '') + ((v - pre) / pre * 100).toFixed(2) + '%'; };
+  ctx.fillStyle = '#8a93a6';
+  ctx.fillText(fmt(hi, 2), x1 + 6, Y(hi) + 7);
   ctx.fillText(fmt(pre, 2), x1 + 6, Y(pre));
-  ctx.fillText(fmt(lo, 2), x1 + 6, Y(lo) - 6);
+  ctx.fillText(fmt(lo, 2), x1 + 6, Y(lo) - 7);
+  ctx.fillStyle = '#5d6880';
+  ctx.fillText(pctOf(hi), x1 + 42, Y(hi) + 7);
+  ctx.fillText('0.00%', x1 + 42, Y(pre));
+  ctx.fillText(pctOf(lo), x1 + 42, Y(lo) - 7);
 
   // 均价线
   ctx.strokeStyle = '#ffb020';
@@ -298,6 +370,59 @@ function drawChart(cv, q, m) {
     ctx.textAlign = l[0] === 0 ? 'left' : (l[0] === 240 ? 'right' : 'center');
     ctx.fillText(l[1], X(l[0]), vBot + 5);
   });
+
+  // 最高 / 最低 标注
+  if (pts.length > 1) {
+    var iMax = 0, iMin = 0;
+    for (var k = 1; k < pts.length; k++) {
+      if (pts[k][1] > pts[iMax][1]) iMax = k;
+      if (pts[k][1] < pts[iMin][1]) iMin = k;
+    }
+    ctx.font = '10px "Segoe UI",sans-serif';
+    ctx.fillStyle = '#8a93a6';
+    var mx = X(iMax), my = Y(pts[iMax][1]);
+    ctx.textAlign = mx > x1 - 64 ? 'right' : 'left';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('高 ' + fmt(pts[iMax][1], 2), mx + (mx > x1 - 64 ? -4 : 4), my - 3);
+    var nx = X(iMin), ny = Y(pts[iMin][1]);
+    ctx.textAlign = nx > x1 - 64 ? 'right' : 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText('低 ' + fmt(pts[iMin][1], 2), nx + (nx > x1 - 64 ? -4 : 4), ny + 3);
+  }
+
+  // 十字光标（悬停 / 触摸）
+  if (hover != null && pts[hover]) {
+    var hp = pts[hover];
+    var hx = Math.round(X(hover)) + 0.5;
+    var hy = Math.round(Y(hp[1])) + 0.5;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(170,185,210,0.55)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(hx, mTop); ctx.lineTo(hx, vBot); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x0, hy); ctx.lineTo(x1, hy); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = '11px "Segoe UI",sans-serif';
+    var pl = fmt(hp[1], 2);
+    ctx.fillStyle = '#33405a';
+    ctx.fillRect(x1 + 2, hy - 8, padR - 4, 16);
+    ctx.fillStyle = '#e6e9ef';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(pl, x1 + 6, hy);
+    var tl = barTime(hp[0]);
+    ctx.fillStyle = '#33405a';
+    ctx.fillRect(hx - 20, vBot + 1, 40, 15);
+    ctx.fillStyle = '#e6e9ef';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(tl, hx, vBot + 3);
+    ctx.beginPath();
+    ctx.arc(X(hover), Y(hp[1]), 3, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffd166';
+    ctx.fill();
+    ctx.restore();
+  }
 }
 
 function sentLabel(v) {
