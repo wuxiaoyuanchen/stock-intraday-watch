@@ -86,6 +86,17 @@
   table.obt td:first-child, table.tkt td:first-child, table.tkt th:first-child { text-align:left; }
   table.tkt th { color:var(--dim); font-weight:500; }
   table.obt tr:last-child td, table.tkt tbody tr:last-child td { border-bottom:none; }
+  #addbox { margin-bottom:14px; }
+  #addbox h2 { font-size:15px; margin:0 0 6px; }
+  .addrow { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .addrow input { background:#121722; border:1px solid var(--line); color:var(--text); border-radius:6px; padding:6px 8px; font-size:13px; width:120px; }
+  #add-kw { flex:1 1 220px; }
+  .addrow input:focus { outline:1px solid #38507a; }
+  .addrow button { background:#22304a; color:#cfe0ff; border:1px solid #38507a; border-radius:6px; padding:7px 14px; font-size:13px; cursor:pointer; }
+  .addrow button:hover { background:#2b3d5e; }
+  .addmsg { font-size:12px; color:var(--dim); margin-top:6px; min-height:16px; }
+  .addmsg.ok { color:#4be08c; }
+  .addmsg.err { color:var(--warn); }
 </style>
 </head>
 <body>
@@ -96,6 +107,18 @@
     <span class="meta">更新 <b id="ts">--</b> · 第 <b id="seq">0</b> 轮 · 行情时间 <b id="qtime">--</b></span>
   </header>
   <div id="alerts"></div>
+  <section id="addbox">
+    <h2>加自选 <span class="fnote">填完点「添加到清单」→ 直接写进 stock-watch/watchlist.csv，约 10 秒后自动生效；首次要点一下选文件</span></h2>
+    <div class="addrow">
+      <input id="add-code" placeholder="代码 如 600519" maxlength="10">
+      <input id="add-name" placeholder="名称 如 贵州茅台" maxlength="20">
+      <input id="add-pct" placeholder="涨跌幅% 默认3" maxlength="6">
+      <input id="add-fast" placeholder="急变% 默认1" maxlength="6">
+      <input id="add-kw" placeholder="关键词 如 白酒/消费（可选，用 / 分隔）" maxlength="80">
+      <button id="add-btn" type="button">添加到清单</button>
+    </div>
+    <div id="add-msg" class="addmsg"></div>
+  </section>
   <section id="charts">
     <h2>分时图 <span class="fnote">主图：分时价 + 均价线 · 副图：每分钟成交量（手）</span></h2>
     <div id="chart-cards"><div class="fmeta">等待第一轮数据…</div></div>
@@ -612,6 +635,114 @@ function renderForecast(s) {
   });
   box.innerHTML = cards.join('') || '<div class="fmeta">暂无短线参考数据</div>';
 }
+
+/* ---------- 加自选：写入 stock-watch/watchlist.csv ---------- */
+function setAddMsg(t, cls) {
+  var el = document.getElementById('add-msg');
+  if (!el) return;
+  el.textContent = t;
+  el.className = 'addmsg' + (cls ? ' ' + cls : '');
+}
+function idbOpen() {
+  return new Promise(function (res, rej) {
+    var r = indexedDB.open('stockwatch-fs', 1);
+    r.onupgradeneeded = function () { r.result.createObjectStore('kv'); };
+    r.onsuccess = function () { res(r.result); };
+    r.onerror = function () { rej(r.error); };
+  });
+}
+function idbSet(v) {
+  return idbOpen().then(function (db) {
+    return new Promise(function (res, rej) {
+      var tx = db.transaction('kv', 'readwrite');
+      tx.objectStore('kv').put(v, 'watchlist');
+      tx.oncomplete = function () { res(); };
+      tx.onerror = function () { rej(tx.error); };
+    });
+  });
+}
+function idbGet() {
+  return idbOpen().then(function (db) {
+    return new Promise(function (res, rej) {
+      var q = db.transaction('kv', 'readonly').objectStore('kv').get('watchlist');
+      q.onsuccess = function () { res(q.result || null); };
+      q.onerror = function () { rej(q.error); };
+    });
+  });
+}
+var wlHandle = null;
+function ensureWlHandle() {
+  return Promise.resolve().then(function () {
+    if (!wlHandle) return null;
+    return wlHandle.queryPermission({ mode: 'readwrite' }).then(function (p) {
+      if (p === 'granted') return wlHandle;
+      return wlHandle.requestPermission({ mode: 'readwrite' }).then(function (p2) {
+        return p2 === 'granted' ? wlHandle : null;
+      });
+    }, function () { return null; });
+  }).then(function (h) {
+    if (h) return h;
+    return window.showOpenFilePicker({
+      multiple: false,
+      types: [{ description: '自选股清单 watchlist.csv', accept: { 'text/csv': ['.csv'], 'text/plain': ['.txt'] } }]
+    }).then(function (arr) {
+      wlHandle = arr[0];
+      return idbSet(wlHandle).catch(function () {}).then(function () { return wlHandle; });
+    });
+  });
+}
+function addToWatchlist() {
+  var code = (document.getElementById('add-code').value || '').trim().toLowerCase();
+  var name = (document.getElementById('add-name').value || '').trim().replace(/,/g, ' ');
+  var pct = (document.getElementById('add-pct').value || '').trim() || '3';
+  var fast = (document.getElementById('add-fast').value || '').trim() || '1';
+  var kw = (document.getElementById('add-kw').value || '').trim().replace(/[,，]/g, '/');
+  if (!/^(sh|sz|bj)?\d{6}$/.test(code)) {
+    setAddMsg('代码格式不对：写 6 位数字（如 600519），或带前缀 sh600519 / sz000001 / bj830799', 'err');
+    return;
+  }
+  if (isNaN(Number(pct)) || isNaN(Number(fast))) {
+    setAddMsg('涨跌幅% / 急变% 要填数字', 'err');
+    return;
+  }
+  var line = [code, name, pct, fast].join(',') + (kw ? ',' + kw : '');
+  if (!window.showOpenFilePicker) {
+    setAddMsg('当前浏览器不支持直接写文件（需 Chrome/Edge）。请手动把这行加到 watchlist.csv：' + line, 'err');
+    return;
+  }
+  ensureWlHandle().then(function (h) {
+    return h.getFile().then(function (f) { return f.text(); }).then(function (text) {
+      var codes = text.split(/\r?\n/).filter(function (l) { return l.trim() && l.trim()[0] !== '#'; })
+        .map(function (l) { return l.split(',')[0].trim().toLowerCase(); });
+      var base = code.replace(/^(sh|sz|bj)/, '');
+      var dup = codes.some(function (c) { return c === code || c.replace(/^(sh|sz|bj)/, '') === base; });
+      if (dup) { setAddMsg('这个代码已经在自选股清单里了：' + code, 'err'); return; }
+      var out = text.replace(/\s*$/, '');
+      out = (out ? out + '\n' : '') + line + '\n';
+      return h.createWritable().then(function (w) {
+        return w.write(out).then(function () { return w.close(); });
+      }).then(function () {
+        setAddMsg('已添加：' + line + '　—— 约 10 秒后自动生效，轮询会开始盯这只票', 'ok');
+      });
+    });
+  }).catch(function (e) {
+    if (e && e.name === 'AbortError') { setAddMsg('已取消（没选文件）', ''); return; }
+    if (e && e.name === 'SecurityError') { setAddMsg('浏览器拒绝写文件。请手动把这行加到 watchlist.csv：' + line, 'err'); return; }
+    setAddMsg('写入失败：' + (e && e.message ? e.message : e), 'err');
+  });
+}
+(function () {
+  var btn = document.getElementById('add-btn');
+  if (btn) btn.addEventListener('click', addToWatchlist);
+  try {
+    idbGet().then(function (h) {
+      if (h && h.name) {
+        wlHandle = h;
+        setAddMsg('已记住清单文件 ' + h.name + '：直接填表点「添加到清单」即可（若弹授权点允许）');
+      }
+    }, function () {});
+  } catch (e) {}
+})();
 
 var running = false;
 function refresh() {

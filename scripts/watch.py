@@ -551,6 +551,15 @@ def main():
     if not entries:
         print("[error] 清单里没有可用的股票代码", flush=True)
         return 2
+
+    def _wl_sig(path):
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    wl_sig = _wl_sig(args.watchlist)
     os.makedirs(args.out, exist_ok=True)
     here = os.path.dirname(os.path.abspath(__file__))
     tpl = os.path.join(here, "..", "assets", "panel.html")
@@ -572,6 +581,16 @@ def main():
     clock_offset = 0.0
     wait_note = False
     while True:
+        sig = _wl_sig(args.watchlist)
+        if sig and sig != wl_sig:
+            wl_sig = sig
+            try:
+                new_entries = load_watchlist(args.watchlist)
+                if new_entries:
+                    entries = new_entries
+                    print(f"[清单] 自选股已更新：{len(entries)} 只（{' '.join(e['symbol'] for e in entries)}）", flush=True)
+            except Exception as exc:
+                print(f"[warn] 清单重新加载失败：{type(exc).__name__} {exc}", flush=True)
         try:
             quotes, server_dt = fetch_quotes([e["symbol"] for e in entries])
             fails = 0
