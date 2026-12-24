@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import time
 import urllib.parse
@@ -25,13 +26,17 @@ SAMPLE_WATCHLIST = """# 自选股清单：每行一只，列：代码,名称,涨
 """
 
 NEWS_REFRESH = 60  # 新闻/公告刷新间隔（秒）
+MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={}"
+MINUTE_REFRESH = 60  # 当日分时刷新间隔（秒）
 BULL_WORDS = ("预增", "扭亏", "回购", "增持", "中标", "签约", "签订", "获批", "批准", "注册",
               "突破", "新高", "涨停", "上调", "增长", "盈利", "分红", "股权激励", "战略合作",
-              "合资", "投产", "扩产", "交付", "订单", "专利", "补贴", "超预期", "量产", "落地")
+              "合资", "投产", "扩产", "交付", "订单", "专利", "补贴", "超预期", "量产", "落地",
+              "反弹", "走强", "净流入", "涨超", "高开")
 BEAR_WORDS = ("预亏", "预减", "亏损", "减持", "质押", "冻结", "违规", "处罚", "警示", "立案",
               "调查", "问询", "诉讼", "仲裁", "退市", "ST", "风险提示", "下调", "下降", "下滑",
               "终止", "失败", "延期", "解禁", "减值", "计提", "停产", "召回", "罚单", "监管",
-              "不及预期", "利空")
+              "不及预期", "利空", "管制", "制裁", "关税", "大跌", "走弱", "回落", "抛售",
+              "净流出", "低开")
 
 
 def now_cn():
@@ -106,12 +111,14 @@ def load_watchlist(path):
             except ValueError:
                 print(f"[warn] 跳过无法识别的代码：{line}", flush=True)
                 continue
-            parts += [""] * (4 - len(parts))
+            parts += [""] * (5 - len(parts))
+            kws = [k.strip() for k in re.split(r"[/|;；、]", parts[4]) if k.strip()]
             entries.append({
                 "symbol": sym,
                 "name": parts[1],
                 "pct": _num_or_none(parts[2]),
                 "fast": _num_or_none(parts[3]),
+                "keywords": kws,
             })
     return entries
 
@@ -258,8 +265,52 @@ def _sentiment(text):
     return max(-2, min(2, s))
 
 
-def fetch_news(code, name):
-    """抓个股最近公告与新闻，返回按时间倒序的条目列表。"""
+def _em_search(kw, n=8, sort="time"):
+    """东财搜索（按时间倒序），返回条目列表。"""
+    param = {"uid": "", "keyword": kw, "type": ["cmsArticleWebOld"], "client": "web",
+             "clientType": "web", "clientVersion": "curr",
+             "param": {"cmsArticleWebOld": {"searchScope": "default", "sort": sort,
+                                            "pageIndex": 1, "pageSize": n, "preTag": "", "postTag": ""}}}
+    url = ("https://search-api-web.eastmoney.com/search/jsonp?cb=cb&param="
+           + urllib.parse.quote(json.dumps(param, ensure_ascii=False)))
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://so.eastmoney.com/"})
+    raw = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", errors="replace")
+    js = json.loads(raw[raw.index("(") + 1:raw.rindex(")")])
+    out = []
+    for x in (js.get("result") or {}).get("cmsArticleWebOld") or []:
+        title = (x.get("title") or "").replace("<em>", "").replace("</em>", "")
+        out.append({"time": (x.get("date") or "")[:16], "kind": "新闻",
+                    "source": x.get("mediaName") or "东方财富", "title": title,
+                    "url": x.get("url") or "",
+                    "sentiment": _sentiment(title + (x.get("content") or "")[:120])})
+    return out
+
+
+def _sina_7x24(terms, pages=2):
+    """新浪 7x24 财经快讯（国内外实时），按关键词过滤。"""
+    out = []
+    for pg in range(1, pages + 1):
+        url = ("https://zhibo.sina.com.cn/api/zhibo/feed?page=%d&page_size=100&zhibo_id=152"
+               "&tag_id=0&dire=f&dpc=1" % pg)
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn/"})
+        js = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8", errors="replace"))
+        feed = (((js.get("result") or {}).get("data") or {}).get("feed") or {}).get("list") or []
+        for x in feed:
+            text = x.get("rich_text") or ""
+            if not any(t and t in text for t in terms):
+                continue
+            if text.startswith("【") and "】" in text:
+                title = text[1:text.index("】")]
+            else:
+                title = text[:80]
+            title = title.replace("\n", " ").strip()
+            out.append({"time": (x.get("create_time") or "")[:16], "kind": "快讯", "source": "新浪7x24",
+                        "title": title, "url": x.get("docurl") or "", "sentiment": _sentiment(text[:200])})
+    return out
+
+
+def fetch_news(code, name, keywords=()):
+    """抓个股相关新闻：东财公告 + 东财搜索（按时间）+ 行业关键词新闻 + 新浪 7x24 快讯（国内外）。"""
     items = []
     try:
         url = ("https://np-anotice-stock.eastmoney.com/api/security/ann?sr=-1&page_size=8&page_index=1"
@@ -279,25 +330,55 @@ def fetch_news(code, name):
     except Exception as exc:
         print(f"[warn] 公告抓取失败：{type(exc).__name__} {exc}", flush=True)
     try:
-        param = {"uid": "", "keyword": name or code, "type": ["cmsArticleWebOld"], "client": "web",
-                 "clientType": "web", "clientVersion": "curr",
-                 "param": {"cmsArticleWebOld": {"searchScope": "default", "sort": "default",
-                                                "pageIndex": 1, "pageSize": 8, "preTag": "", "postTag": ""}}}
-        url = ("https://search-api-web.eastmoney.com/search/jsonp?cb=cb&param="
-               + urllib.parse.quote(json.dumps(param, ensure_ascii=False)))
-        req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://so.eastmoney.com/"})
-        raw = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", errors="replace")
-        js = json.loads(raw[raw.index("(") + 1:raw.rindex(")")])
-        for x in (js.get("result") or {}).get("cmsArticleWebOld") or []:
-            title = x.get("title") or ""
-            items.append({"time": (x.get("date") or "")[:16], "kind": "新闻",
-                          "source": x.get("mediaName") or "东方财富", "title": title,
-                          "url": x.get("url") or "",
-                          "sentiment": _sentiment(title + (x.get("content") or "")[:120])})
+        items += _em_search(name or code, 10)
     except Exception as exc:
-        print(f"[warn] 新闻抓取失败：{type(exc).__name__} {exc}", flush=True)
-    items.sort(key=lambda x: x["time"], reverse=True)
-    return items
+        print(f"[warn] 新闻搜索失败：{type(exc).__name__} {exc}", flush=True)
+    rel = list(keywords) + ["半导体", "芯片", "封装", "晶圆", "光刻", "制程"]
+    for kw in list(keywords)[:4]:
+        try:
+            for it in _em_search(kw, 6):
+                if not any(r in it["title"] for r in rel):
+                    continue
+                it["kind"] = "行业"
+                items.append(it)
+        except Exception as exc:
+            print(f"[warn] 行业新闻抓取失败（{kw}）：{type(exc).__name__} {exc}", flush=True)
+    try:
+        terms = [t for t in [name, code, *keywords] if t]
+        items += _sina_7x24(terms, 2)
+    except Exception as exc:
+        print(f"[warn] 快讯抓取失败：{type(exc).__name__} {exc}", flush=True)
+    seen, uniq = set(), []
+    for it in sorted(items, key=lambda x: x["time"], reverse=True):
+        key = it["title"][:40]
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(it)
+    return uniq[:40]
+
+
+def fetch_minute(sym):
+    """抓当日分时（每分钟）：返回 {'date': 'yyyymmdd', 'points': [[hhmm, price, avg, vol], ...]}，vol 为当分钟成交量（手）。"""
+    url = MINUTE_URL.format(sym)
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://gu.qq.com/"})
+    d = json.loads(urllib.request.urlopen(req, timeout=8).read().decode("utf-8", errors="replace"))
+    inner = ((d.get("data") or {}).get(sym) or {}).get("data") or {}
+    rows = inner.get("data") or []
+    pts = []
+    prev_cum = 0.0
+    for r in rows:
+        p = str(r).split()
+        if len(p) < 4:
+            continue
+        hhmm, price, cum, amt = p[0], _f(p[1]), _f(p[2]), _f(p[3])
+        if price <= 0:
+            continue
+        avg = amt / (cum * 100.0) if cum > 0 else price
+        vol = max(0.0, cum - prev_cum)
+        prev_cum = cum
+        pts.append([hhmm, round(price, 3), round(avg, 3), int(vol)])
+    return {"date": str(inner.get("date") or ""), "points": pts}
 
 
 def build_forecast(q, news_items, now):
@@ -388,6 +469,8 @@ def main():
     alerts = Alerts(args.cooldown)
     news_map = {}
     news_ts = 0.0
+    minute_map = {}
+    minute_ts = 0.0
     seq = 0
     fails = 0
     clock_offset = 0.0
@@ -427,7 +510,14 @@ def main():
             for e in entries:
                 q0 = quotes.get(e["symbol"]) or {}
                 nm = q0.get("name") or e["name"] or e["symbol"][2:]
-                news_map[e["symbol"]] = fetch_news(e["symbol"][2:], nm)
+                news_map[e["symbol"]] = fetch_news(e["symbol"][2:], nm, e.get("keywords") or ())
+        if time.time() - minute_ts >= MINUTE_REFRESH:
+            minute_ts = time.time()
+            for e in entries:
+                try:
+                    minute_map[e["symbol"]] = fetch_minute(e["symbol"])
+                except Exception as exc:
+                    print(f"[warn] 分时抓取失败 {e['symbol']}：{type(exc).__name__} {exc}", flush=True)
         forecasts = {}
         for st in stocks:
             sym0 = st.get("symbol")
@@ -443,6 +533,10 @@ def main():
             "alerts": alerts.history[-8:][::-1],
             "news": news_map,
             "forecasts": forecasts,
+            "minute": {sym: {"date": md.get("date", ""),
+                             "preclose": (quotes.get(sym) or {}).get("preclose", 0),
+                             "points": md.get("points", [])}
+                       for sym, md in minute_map.items()},
         }
         atomic_write(os.path.join(args.out, "snapshot.js"),
                      "window.__SNAPSHOT__ = " + json.dumps(snap, ensure_ascii=False) + ";\n")

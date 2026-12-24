@@ -57,6 +57,17 @@
   .nsent { font-size:11px; padding:0 5px; border-radius:3px; background:#26303f; color:var(--dim); }
   .nsent.pos { background:#3a1a1a; color:var(--up); }
   .nsent.neg { background:#123a2a; color:var(--down); }
+  #charts { margin-bottom:14px; }
+  #charts h2 { font-size:15px; margin:0 0 8px; }
+  .chartcard { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px 6px; margin-bottom:10px; }
+  .chead { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 12px; margin-bottom:4px; }
+  .cprice { font-size:18px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .cpct { font-size:13px; font-variant-numeric:tabular-nums; }
+  .clegend { font-size:12px; color:var(--dim); }
+  .clegend i { display:inline-block; width:14px; border-top:2px solid; vertical-align:middle; margin:0 3px 0 8px; }
+  .lg-price { border-color:#9cc4ff; }
+  .lg-avg { border-color:#ffb020; }
+  .chart { display:block; width:100%; height:300px; }
 </style>
 </head>
 <body>
@@ -67,6 +78,10 @@
     <span class="meta">更新 <b id="ts">--</b> · 第 <b id="seq">0</b> 轮 · 行情时间 <b id="qtime">--</b></span>
   </header>
   <div id="alerts"></div>
+  <section id="charts">
+    <h2>分时图 <span class="fnote">主图：分时价 + 均价线 · 副图：每分钟成交量（手）</span></h2>
+    <div id="chart-cards"><div class="fmeta">等待第一轮数据…</div></div>
+  </section>
   <div class="tablewrap">
     <table>
       <thead><tr>
@@ -141,7 +156,148 @@ function render(s) {
   }).join('');
   document.getElementById('rows').innerHTML = rows ||
     '<tr><td colspan="13" style="text-align:center;color:#8a93a6">清单为空</td></tr>';
+  renderCharts(s);
   renderForecast(s);
+}
+
+var chartSig = '';
+var CHART_TOTAL = 240;
+function renderCharts(s) {
+  var box = document.getElementById('chart-cards');
+  var stocks = s.stocks || [];
+  var minute = s.minute || {};
+  var sig = stocks.map(function (q) { return q.symbol; }).join(',');
+  if (sig !== chartSig) {
+    chartSig = sig;
+    box.innerHTML = stocks.map(function (q, i) {
+      return '<div class="chartcard" data-i="' + i + '">' +
+        '<div class="chead"><span class="chead-txt"></span>' +
+        '<span class="clegend"><i class="lg-price"></i>分时<i class="lg-avg"></i>均价</span></div>' +
+        '<canvas class="chart"></canvas></div>';
+    }).join('') || '<div class="fmeta">清单为空</div>';
+  }
+  stocks.forEach(function (q, i) {
+    var card = box.querySelector('.chartcard[data-i="' + i + '"]');
+    if (!card) return;
+    var m = minute[q.symbol] || {};
+    var pts = m.points || [];
+    var c = cls(q.pct);
+    card.querySelector('.chead-txt').innerHTML = '<b>' + esc(q.name) + ' ' + esc(q.code) + '</b> ' +
+      '<span class="cprice ' + c + '">' + fmt(q.price, 2) + '</span> ' +
+      '<span class="cpct ' + c + '">' + (q.pct > 0 ? '+' : '') + fmt(q.pct, 2) + '%</span>' +
+      '<span class="clegend" style="margin-left:10px">昨收 ' + fmt(m.preclose || q.preclose, 2) +
+      ' · ' + (m.date ? esc(m.date) : '') + ' · ' + pts.length + ' 分钟</span>';
+    var cv = card.querySelector('canvas');
+    if (cv && pts.length) drawChart(cv, q, m);
+  });
+}
+
+function drawChart(cv, q, m) {
+  var pts = m.points || [];
+  var dpr = window.devicePixelRatio || 1;
+  var W = cv.clientWidth || 900;
+  var H = 300;
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(H * dpr);
+  var ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  var padL = 4, padR = 56, padT = 6;
+  var mainH = 196, gap = 14, volH = 56;
+  var x0 = padL, x1 = W - padR, pw = x1 - x0;
+  var mTop = padT, mBot = mTop + mainH;
+  var vTop = mBot + gap, vBot = vTop + volH;
+
+  var pre = m.preclose || q.preclose || pts[0][1];
+  if (!(pre > 0)) pre = pts[0][1];
+  var dev = 0;
+  for (var i = 0; i < pts.length; i++) {
+    dev = Math.max(dev, Math.abs(pts[i][1] - pre), Math.abs(pts[i][2] - pre));
+  }
+  if (dev <= 0) dev = pre * 0.01;
+  dev *= 1.15;
+  var hi = pre + dev, lo = pre - dev;
+
+  function X(i) { return x0 + (i / CHART_TOTAL) * pw; }
+  function Y(p) { return mTop + (hi - p) / (hi - lo) * mainH; }
+
+  // 网格 + 昨收虚线
+  ctx.lineWidth = 1;
+  [hi, pre + dev / 2, pre, pre - dev / 2, lo].forEach(function (v, k) {
+    var y = Math.round(Y(v)) + 0.5;
+    ctx.strokeStyle = k === 2 ? '#3a4354' : '#252c3a';
+    ctx.setLineDash(k === 2 ? [4, 4] : []);
+    ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke();
+  });
+  ctx.setLineDash([]);
+  [60, 120, 180].forEach(function (i) {
+    var x = Math.round(X(i)) + 0.5;
+    ctx.strokeStyle = '#1d2431';
+    ctx.beginPath(); ctx.moveTo(x, mTop); ctx.lineTo(x, vBot); ctx.stroke();
+  });
+
+  // 右侧价格刻度
+  ctx.fillStyle = '#8a93a6';
+  ctx.font = '11px "Segoe UI",sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(fmt(hi, 2), x1 + 6, Y(hi) + 6);
+  ctx.fillText(fmt(pre, 2), x1 + 6, Y(pre));
+  ctx.fillText(fmt(lo, 2), x1 + 6, Y(lo) - 6);
+
+  // 均价线
+  ctx.strokeStyle = '#ffb020';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (var a = 0; a < pts.length; a++) {
+    var ax = X(a), ay = Y(pts[a][2]);
+    if (a === 0) ctx.moveTo(ax, ay); else ctx.lineTo(ax, ay);
+  }
+  ctx.stroke();
+
+  // 分时线
+  ctx.strokeStyle = '#9cc4ff';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (var b = 0; b < pts.length; b++) {
+    var bx = X(b), by = Y(pts[b][1]);
+    if (b === 0) ctx.moveTo(bx, by); else ctx.lineTo(bx, by);
+  }
+  ctx.stroke();
+
+  // 最新点
+  var last = pts[pts.length - 1];
+  ctx.fillStyle = last[1] >= pre ? '#f04b4b' : '#1fb97a';
+  ctx.beginPath();
+  ctx.arc(X(pts.length - 1), Y(last[1]), 2.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 副图：每分钟成交量
+  var maxVol = 0;
+  for (var c = 0; c < pts.length; c++) maxVol = Math.max(maxVol, pts[c][3]);
+  if (maxVol <= 0) maxVol = 1;
+  var bw = Math.max(1, pw / (CHART_TOTAL + 1) - 0.5);
+  for (var d = 0; d < pts.length; d++) {
+    var p = pts[d];
+    var vh = p[3] / maxVol * volH;
+    if (p[3] > 0 && vh < 0.6) vh = 0.6;
+    var prevP = d > 0 ? pts[d - 1][1] : pre;
+    ctx.fillStyle = p[1] >= prevP ? 'rgba(240,75,75,0.8)' : 'rgba(31,185,122,0.8)';
+    ctx.fillRect(X(d) - bw / 2, vBot - vh, bw, vh);
+  }
+  ctx.strokeStyle = '#252c3a';
+  ctx.beginPath(); ctx.moveTo(x0, vBot + 0.5); ctx.lineTo(x1, vBot + 0.5); ctx.stroke();
+  ctx.fillStyle = '#8a93a6';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText('成交量(手)', x1 + 6, vTop);
+
+  // 时间轴
+  [[0, '09:30'], [60, '10:30'], [120, '11:30/13:00'], [180, '14:00'], [240, '15:00']].forEach(function (l) {
+    ctx.textAlign = l[0] === 0 ? 'left' : (l[0] === 240 ? 'right' : 'center');
+    ctx.fillText(l[1], X(l[0]), vBot + 5);
+  });
 }
 
 function sentLabel(v) {
@@ -162,7 +318,7 @@ function renderForecast(s) {
     if (!f) return;
     var vcls = f.verdict === '偏多' ? 'up' : (f.verdict === '偏空' ? 'down' : 'flat');
     var reasons = (f.reasons || []).map(function (r) { return '<li>' + esc(r) + '</li>'; }).join('');
-    var news = ((s.news || {})[q.symbol] || []).slice(0, 5).map(function (n) {
+    var news = ((s.news || {})[q.symbol] || []).slice(0, 10).map(function (n) {
       var link = n.url ? '<a href="' + esc(n.url) + '" target="_blank" rel="noopener">' + esc(n.title) + '</a>' : esc(n.title);
       return '<li><span class="ntime">' + esc(fmtTime(n.time)) + '</span>' +
         '<span class="nkind">' + esc(n.kind) + '</span>' + link + sentLabel(n.sentiment) + '</li>';
@@ -201,6 +357,9 @@ function refresh() {
   s.onerror = function () { /* 快照还没生成，稍后重试 */ };
   document.head.appendChild(s);
 }
+window.addEventListener('resize', function () {
+  if (window.__SNAPSHOT__) renderCharts(window.__SNAPSHOT__);
+});
 refresh();
 setInterval(function () { if (!running) refresh(); }, 2000);
 </script>

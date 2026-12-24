@@ -27,6 +27,13 @@
 | 49 | 量比 | |
 | 51 | 均价 | |
 
+## 分时数据（面板主图 / 副图）
+
+- 接口：`https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=sh600519`，返回当日每分钟一行：`HHMM 价格 累计成交量(手) 累计成交额(元)`。
+- 每 60 秒刷新一次（`MINUTE_REFRESH`），写进快照的 `minute` 字段：`{symbol: {date, preclose, points: [[hhmm, price, avg, vol], ...]}}`。
+- `avg` = 累计成交额 / (累计成交量 × 100)，即当日均价；`vol` = 当分钟成交量（手，由累计量差分得到）。
+- 主图：分时价折线 + 均价线，以昨收为对称中线；副图：每分钟成交量柱（红涨绿跌）。
+
 ## 异动口径
 
 | 类型 | 触发条件 | 可调参数 |
